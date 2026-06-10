@@ -15,7 +15,6 @@ import {
   ShieldAlert,
   Megaphone,
   Ticket,
-  TrendingUp,
   Info,
 } from "lucide-react";
 
@@ -548,7 +547,7 @@ const CALLS_YELLOW_FLOOR = 4;
 const SPEED_GOOD = SPEED_GREEN;
 const CALLS_PER_LEAD_FLOOR = CALLS_GREEN_FLOOR;
 
-const evaluateGate = (speed, callsPerLead) => {
+const evaluateGate = (speed, callsPerLead, bookingRate) => {
   const speedKnown = !!speed;
   const callsKnown = callsPerLead > 0;
 
@@ -561,22 +560,36 @@ const evaluateGate = (speed, callsPerLead) => {
     callsKnown && callsPerLead >= CALLS_YELLOW_FLOOR && callsPerLead < CALLS_GREEN_FLOOR;
   const callsRed = callsKnown && callsPerLead < CALLS_YELLOW_FLOOR;
 
-  let status; // "passed" | "caution" | "failed"
+  // Booking-rate override: if Lead→Book lands in the Green band, the leads
+  // being reached ARE converting — which means lead quality is sound and
+  // ad-side recommendations can flow case-by-case even when speed/calls
+  // aren't clean. Execution still gets coached; ads just aren't blocked.
+  const bookingGreen =
+    typeof bookingRate === "number" && bookingRate > BENCHMARKS.booking.yellow;
+
+  let baseStatus; // "passed" | "caution" | "failed"
   if (!speedKnown || !callsKnown) {
-    status = "failed"; // missing data → treat as failed
+    baseStatus = "failed"; // missing data → treat as failed
   } else if (speedRed || callsRed) {
-    status = "failed";
+    baseStatus = "failed";
   } else if (speedYellow || callsYellow) {
-    status = "caution";
+    baseStatus = "caution";
   } else {
-    status = "passed";
+    baseStatus = "passed";
   }
+
+  // Apply booking override: failed → caution (ads can still flow case-by-case)
+  const bookingOverride = bookingGreen && baseStatus === "failed";
+  const status = bookingOverride ? "caution" : baseStatus;
 
   return {
     status,
     passed: status === "passed",
     caution: status === "caution",
     failed: status === "failed",
+    // Booking-rate override flags
+    bookingGreen,
+    bookingOverride,
     // Granular flags for the UI
     speedGreen,
     speedYellow,
@@ -765,6 +778,12 @@ const BUCKETS = {
         ],
       },
       {
+        title: "Are they using The Carrot Trick?",
+        resources: [
+          { label: "The Carrot Trick — GMM Lesson", url: CIRCLE("803632", "217125") },
+        ],
+      },
+      {
         title: "Do they have social proof in place?",
         resources: [
           { label: "Social Proof — GMM Lesson", url: CIRCLE("803656", "217216") },
@@ -878,16 +897,6 @@ const BUCKETS = {
           label: "Free Trial",
           resources: [
             { label: "Free Trial Offer — GMM Lesson", url: CIRCLE("821644", "222804", "sales-training-hub") },
-          ],
-        },
-        {
-          value: "low_barrier",
-          label: "Low Barrier Offer",
-          note:
-            "Paid intro or mini-pass — the math is closer to a challenge but the sales conversation is closer to a trial. Both playbooks below apply; lean on whichever model fits your offer.",
-          resources: [
-            { label: "Free Trial Offer — GMM Lesson", url: CIRCLE("821644", "222804", "sales-training-hub") },
-            { label: "Challenge Offer — GMM Lesson", url: CIRCLE("821645", "222804", "sales-training-hub") },
           ],
         },
         {
@@ -1579,12 +1588,7 @@ export default function CSFunnelCoach() {
   const [churnRate, setChurnRate] = useState("8"); // default per playbook
   const [hasComplaint, setHasComplaint] = useState(null);
   const [selectedComplaints, setSelectedComplaints] = useState([]);
-  const [feoType, setFeoType] = useState(""); // "free_trial" | "low_barrier" | "challenge" | ""
-  const [metaSpend, setMetaSpend] = useState("");
-  const [googleSpend, setGoogleSpend] = useState("");
-  const [organicSpend, setOrganicSpend] = useState("");
-  const [agencyFees, setAgencyFees] = useState("");
-  const [simChurnRaw, setSimChurnRaw] = useState(null); // simulated churn slider override (absolute %)
+  const [feoType, setFeoType] = useState(""); // "free_trial" | "challenge" | "other" | ""
   const [simOverrides, setSimOverrides] = useState({}); // {booking: 30, show: 70, ...}
   const [submitted, setSubmitted] = useState(false);
   const resultsRef = useRef(null);
@@ -1599,10 +1603,6 @@ export default function CSFunnelCoach() {
     const feoP = parseFloat(feoPrice) || 0;
     const memP = parseFloat(membershipPrice) || 0;
     const churn = parseFloat(churnRate) || 0;
-    const meta = parseFloat(metaSpend) || 0;
-    const google = parseFloat(googleSpend) || 0;
-    const organic = parseFloat(organicSpend) || 0;
-    const agency = parseFloat(agencyFees) || 0;
     let weeksSince = null;
     if (lastReactivation) {
       const ms = Date.now() - new Date(lastReactivation).getTime();
@@ -1625,38 +1625,6 @@ export default function CSFunnelCoach() {
     const frontEndCash = feoRevenue + firstMonthMemberRevenue;
     const ltvPerMember = churn > 0 && memP > 0 ? memP / (churn / 100) : 0;
     const totalLtv = so * ltvPerMember;
-
-    // Marketing math — all derived from the same funnel + spend numbers
-    const totalAdSpend = meta + google + organic;
-    const totalMarketingCost = totalAdSpend + agency;
-    const ROAS = totalAdSpend > 0 ? frontEndCash / totalAdSpend : 0;
-    // Member CAC = total marketing cost ÷ converted members (sold)
-    const memberCAC = so > 0 ? totalMarketingCost / so : 0;
-    // For FEO models, also surface cost per FEO signup (top-of-funnel acquisition cost)
-    const offerCAC = feoOn && feo > 0 ? totalMarketingCost / feo : 0;
-    const cacToLtv = ltvPerMember > 0 && memberCAC > 0 ? (memberCAC / ltvPerMember) * 100 : 0;
-    const paybackMonths = memberCAC > 0 && memP > 0 ? memberCAC / memP : 0;
-    const breakEvenMembers = memP > 0 ? Math.ceil(totalMarketingCost / memP) : 0;
-    // Channel mix percentages
-    const metaPct = totalAdSpend > 0 ? (meta / totalAdSpend) * 100 : 0;
-    const googlePct = totalAdSpend > 0 ? (google / totalAdSpend) * 100 : 0;
-    const organicPct = totalAdSpend > 0 ? (organic / totalAdSpend) * 100 : 0;
-    const agencyOfSpend = totalAdSpend > 0 ? (agency / totalAdSpend) * 100 : 0;
-    // Health score — CAC-to-LTV dominant, ROAS as a bonus modifier.
-    //   Base:  100 − CAC-to-LTV%   (so 0% CAC-to-LTV = 100, 100% = 0)
-    //   Bonus: (ROAS − 2) × 5, capped at ±20 (only applies to non-free-trial models)
-    //   Final: clamped 0..100
-    // Bands: Green ≥ 80, Yellow 50–79, Red < 50 — aligned with the CAC-to-LTV benchmarks.
-    const isFreeTrialModel = feoOn && !feoIsPaid;
-    let healthScore = 0;
-    if (memberCAC > 0 && ltvPerMember > 0) {
-      let s = Math.max(0, 100 - cacToLtv);
-      if (!isFreeTrialModel && ROAS > 0) {
-        const roasBonus = Math.max(-20, Math.min(20, (ROAS - 2) * 5));
-        s += roasBonus;
-      }
-      healthScore = Math.max(0, Math.min(100, s));
-    }
 
     return {
       leads: l,
@@ -1682,27 +1650,8 @@ export default function CSFunnelCoach() {
       frontEndCash,
       ltvPerMember,
       totalLtv,
-      // Marketing additions
-      metaSpend: meta,
-      googleSpend: google,
-      organicSpend: organic,
-      agencyFees: agency,
-      totalAdSpend,
-      totalMarketingCost,
-      ROAS,
-      memberCAC,
-      offerCAC,
-      cacToLtv,
-      paybackMonths,
-      breakEvenMembers,
-      metaPct,
-      googlePct,
-      organicPct,
-      agencyOfSpend,
-      isFreeTrialModel,
-      healthScore,
     };
-  }, [leads, booked, showed, sold, calls, feoSales, usesFeo, lastReactivation, feoPrice, membershipPrice, churnRate, metaSpend, googleSpend, organicSpend, agencyFees]);
+  }, [leads, booked, showed, sold, calls, feoSales, usesFeo, lastReactivation, feoPrice, membershipPrice, churnRate]);
 
   // Flag when a downstream count exceeds its upstream count (walk-ins are
   // legit, but the coach should verify it's not a data-entry slip)
@@ -1796,7 +1745,7 @@ export default function CSFunnelCoach() {
   const reactivationInsight = submitted
     ? reactivationStatus(data.weeksSinceReactivation)
     : null;
-  const gate = submitted ? evaluateGate(speed, data.callsPerLead) : null;
+  const gate = submitted ? evaluateGate(speed, data.callsPerLead, data.bookingRate) : null;
 
   // Active buckets — every category the client falls into
   const activeBuckets = useMemo(() => {
@@ -1864,11 +1813,6 @@ export default function CSFunnelCoach() {
     setHasComplaint(null);
     setSelectedComplaints([]);
     setFeoType("");
-    setMetaSpend("");
-    setGoogleSpend("");
-    setOrganicSpend("");
-    setAgencyFees("");
-    setSimChurnRaw(null);
     setSimOverrides({});
     setSubmitted(false);
   };
@@ -1904,7 +1848,7 @@ export default function CSFunnelCoach() {
               color: "#0c1a3d",
             }}
           >
-            Funnel + Marketing<br />Diagnostic
+            Funnel Diagnostic
           </h1>
 
           {/* Tagline */}
@@ -1912,17 +1856,16 @@ export default function CSFunnelCoach() {
             className="text-stone-700 text-base md:text-lg max-w-2xl mb-3 leading-relaxed"
             style={{ fontFamily: '"Archivo", sans-serif' }}
           >
-            Plug in the funnel numbers and marketing spend. Get a coached read
-            on where the leak is, what it's costing in ROAS and CAC, and
-            whether ad-lever changes are even on the table yet.
+            Plug in the funnel numbers. Get a coached read on where the leak
+            is, what to fix first, and whether ad-lever changes are even on the
+            table yet.
           </p>
           <p
             className="text-stone-700 text-base max-w-2xl leading-relaxed"
             style={{ fontFamily: '"Archivo", sans-serif' }}
           >
-            Marketing spend is optional — leave it blank to run the funnel
-            diagnostic on its own. If a stage looks scary red, that's normal —
-            you're in the right place and we'll work through it together 💪
+            If a stage looks scary red, that's normal — you're in the right
+            place and we'll work through it together 💪
           </p>
 
           {/* Decorative accent bar */}
@@ -1977,7 +1920,6 @@ export default function CSFunnelCoach() {
                     onClick={() => {
                       setUsesFeo(false);
                       setFeoSales("");
-                      setFeoType("");
                     }}
                     className={`px-5 py-2 text-sm font-bold uppercase tracking-wider rounded transition-colors ${
                       usesFeo === false
@@ -1990,48 +1932,6 @@ export default function CSFunnelCoach() {
                   </button>
                 </div>
               </div>
-
-              {/* FEO Model sub-selector — appears only when FEO is on */}
-              {usesFeo === true && (
-                <div className="mt-4 pt-4 border-t border-slate-200">
-                  <p
-                    className="text-xs uppercase tracking-wider font-bold text-stone-600 mb-2"
-                    style={{ fontFamily: '"Archivo", sans-serif' }}
-                  >
-                    Which type of FEO?
-                  </p>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                    {[
-                      { value: "free_trial", label: "Free Trial", desc: "No-cost trial period" },
-                      { value: "low_barrier", label: "Low Barrier", desc: "Paid intro / mini-pass" },
-                      { value: "challenge", label: "Challenge", desc: "6-week / transformation" },
-                    ].map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setFeoType(opt.value)}
-                        className={`text-left p-3 rounded border-2 transition-all ${
-                          feoType === opt.value
-                            ? "bg-blue-700 border-blue-700 text-white"
-                            : "bg-white border-slate-300 text-stone-700 hover:border-blue-700"
-                        }`}
-                        style={{ fontFamily: '"Archivo", sans-serif' }}
-                      >
-                        <p className="font-bold uppercase text-xs tracking-wider mb-0.5">
-                          {opt.label}
-                        </p>
-                        <p
-                          className={`text-xs ${
-                            feoType === opt.value ? "text-blue-100" : "text-stone-500"
-                          }`}
-                        >
-                          {opt.desc}
-                        </p>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
 
             <div
@@ -2143,7 +2043,7 @@ export default function CSFunnelCoach() {
                 />
               )}
               <NumberInput
-                label="Average Membership Price"
+                label="Membership Sale Amount"
                 icon={DollarSign}
                 value={membershipPrice}
                 onChange={setMembershipPrice}
@@ -2306,57 +2206,6 @@ export default function CSFunnelCoach() {
                 </div>
               )}
             </div>
-          </SectionCard>
-
-          {/* MARKETING SPEND */}
-          <SectionCard
-            title="Marketing Spend"
-            description="What the client spent on marketing this reporting period. Ad spend by channel reveals concentration risk; agency fees are overhead on top of media — tracked separately so ROAS math stays honest."
-          >
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-              <NumberInput
-                label="Meta Ad Spend"
-                icon={Megaphone}
-                value={metaSpend}
-                onChange={setMetaSpend}
-                placeholder="0"
-                prefix="$"
-                tooltip="Total spent on Facebook and Instagram ads this period — lead gen, boosted posts, retargeting."
-              />
-              <NumberInput
-                label="Google Ad Spend"
-                icon={Megaphone}
-                value={googleSpend}
-                onChange={setGoogleSpend}
-                placeholder="0"
-                prefix="$"
-                tooltip="Total spent on Google Ads — Search, Display, YouTube, Performance Max."
-              />
-              <NumberInput
-                label="Organic / Other"
-                icon={Sparkles}
-                value={organicSpend}
-                onChange={setOrganicSpend}
-                placeholder="0"
-                prefix="$"
-                tooltip="Organic or referral growth costs: SEO tools, content, influencer fees, referral bonuses, community events."
-              />
-              <NumberInput
-                label="Agency Fees"
-                icon={DollarSign}
-                value={agencyFees}
-                onChange={setAgencyFees}
-                placeholder="0"
-                prefix="$"
-                tooltip="Monthly fees paid to an agency or freelancer for managing campaigns, creative, or strategy. Overhead on top of media buying — tracked here so ROAS doesn't get blurred."
-              />
-            </div>
-            <p
-              className="text-xs text-stone-500 mt-4 leading-relaxed"
-              style={{ fontFamily: '"Archivo", sans-serif' }}
-            >
-              Leave blank if you don't have the numbers — the marketing economics panel will just stay hidden. Funnel diagnostic still runs.
-            </p>
           </SectionCard>
 
           {/* LEAD QUALITY CONCERNS */}
@@ -3160,7 +3009,7 @@ export default function CSFunnelCoach() {
                           className="text-xs italic text-stone-500 mb-3"
                           style={{ fontFamily: '"Archivo", sans-serif' }}
                         >
-                          Add an Average Membership Price in the Revenue &
+                          Add a Membership Sale Amount in the Revenue &
                           Retention section to see the dollar impact.
                         </p>
                       )}
@@ -3541,7 +3390,7 @@ export default function CSFunnelCoach() {
                       className="text-xs italic text-stone-500 mt-3"
                       style={{ fontFamily: '"Archivo", sans-serif' }}
                     >
-                      Add an Average Membership Price in the Revenue & Retention section to see the dollar impact of fixing churn.
+                      Add a Membership Sale Amount in the Revenue & Retention section to see the dollar impact of fixing churn.
                     </p>
                   )}
                 </div>
@@ -4307,7 +4156,9 @@ export default function CSFunnelCoach() {
                           className="text-amber-800 text-xs font-bold uppercase tracking-[0.15em] mb-1"
                           style={{ fontFamily: '"Archivo", sans-serif' }}
                         >
-                          Caution — Execution in Yellow
+                          {gate.bookingOverride
+                            ? "Caution — Booking Rate Covering for Weak Execution"
+                            : "Caution — Execution in Yellow"}
                         </p>
                         <h3
                           className="text-xl md:text-2xl mb-2 leading-tight"
@@ -4319,21 +4170,36 @@ export default function CSFunnelCoach() {
                         >
                           Ad-lever changes can flow — case-by-case
                         </h3>
-                        <p
-                          className="text-amber-900 text-sm leading-relaxed"
-                          style={{ fontFamily: '"Archivo", sans-serif' }}
-                        >
-                          Execution isn't fully locked, but it's not red either.
-                          The standard play is still to fix execution first —
-                          but if the client's situation warrants it, pull an ad
-                          lever now. Just be ready to revisit if execution
-                          doesn't tighten in the next 2–4 weeks.
-                        </p>
+                        {gate.bookingOverride ? (
+                          <p
+                            className="text-amber-900 text-sm leading-relaxed"
+                            style={{ fontFamily: '"Archivo", sans-serif' }}
+                          >
+                            Speed and/or follow-up cadence are weak, but the booking rate ({data.bookingRate.toFixed(1)}%) is sitting in the Green — meaning the leads the team IS reaching are converting to bookings. That tells us lead quality is sound, so ad-side recs aren't blocked. <strong>Two things must still happen:</strong> (1) keep coaching the speed and call cadence — the team is leaving leads on the table; (2) <strong>monitor the booking rate closely.</strong> If it slips into yellow or red on a future check-in, the cover collapses and we have to coach the execution side harder before any more ad-lever decisions.
+                          </p>
+                        ) : (
+                          <p
+                            className="text-amber-900 text-sm leading-relaxed"
+                            style={{ fontFamily: '"Archivo", sans-serif' }}
+                          >
+                            Execution isn't fully locked, but it's not red either.
+                            The standard play is still to fix execution first —
+                            but if the client's situation warrants it, pull an ad
+                            lever now. Just be ready to revisit if execution
+                            doesn't tighten in the next 2–4 weeks.
+                          </p>
+                        )}
                       </div>
                     </div>
 
                     {/* Status grid */}
-                    <div className="grid md:grid-cols-2 gap-3 mb-4">
+                    <div
+                      className={`grid ${
+                        gate.bookingOverride
+                          ? "md:grid-cols-3"
+                          : "md:grid-cols-2"
+                      } gap-3 mb-4`}
+                    >
                       <div
                         className={`p-3 rounded-lg border ${
                           gate.speedGreen
@@ -4360,7 +4226,7 @@ export default function CSFunnelCoach() {
                             ? "✓ Green band"
                             : gate.speedYellow
                             ? "⚠ Yellow band — push to under 30 min"
-                            : "✗ Red"}
+                            : "✗ Red — coach this"}
                         </p>
                       </div>
                       <div
@@ -4389,9 +4255,28 @@ export default function CSFunnelCoach() {
                             ? `✓ ${data.callsPerLead.toFixed(1)} (Green)`
                             : gate.callsYellow
                             ? `⚠ ${data.callsPerLead.toFixed(1)} attempts — push to 6+`
-                            : `✗ ${data.callsPerLead.toFixed(1)} attempts (Red)`}
+                            : `✗ ${data.callsPerLead.toFixed(1)} attempts — coach this`}
                         </p>
                       </div>
+                      {gate.bookingOverride && (
+                        <div className="p-3 rounded-lg border border-emerald-300 bg-emerald-50">
+                          <p
+                            className="text-xs uppercase tracking-wider text-stone-600 font-bold mb-0.5"
+                            style={{ fontFamily: '"Archivo", sans-serif' }}
+                          >
+                            Booking Rate (override)
+                          </p>
+                          <p
+                            className="text-sm font-bold"
+                            style={{
+                              fontFamily: '"Archivo", sans-serif',
+                              color: "#0c1a3d",
+                            }}
+                          >
+                            ✓ {data.bookingRate.toFixed(1)}% — Green · WATCH this
+                          </p>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -4655,707 +4540,6 @@ export default function CSFunnelCoach() {
               );
             })()}
 
-            {/* ============================================================ */}
-            {/* MARKETING ECONOMICS — shown when there's spend data         */}
-            {/* ============================================================ */}
-            {(data.totalAdSpend > 0 || data.totalMarketingCost > 0) && (
-              <>
-                {/* MARKETING DIVIDER */}
-                <div className="flex items-center gap-3 pt-2">
-                  <div className="h-1 w-16 bg-yellow-300" />
-                  <p
-                    className="text-blue-700 text-xs font-bold uppercase tracking-[0.2em]"
-                    style={{ fontFamily: '"Archivo", sans-serif' }}
-                  >
-                    Marketing Economics
-                  </p>
-                  <div className="h-1 flex-1 bg-blue-700" />
-                </div>
-
-                {/* KEY METRICS */}
-                <SectionCard
-                  title="Key Marketing Metrics"
-                  description="The cost side of the funnel. ROAS measures first-month return; member CAC and LTV measure long-term economics. Free-trial models are judged on CAC + LTV, not ROAS."
-                >
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                    {/* ROAS */}
-                    <div className="relative bg-blue-700 rounded-lg p-5 text-white">
-                      <div className="flex items-center gap-1.5 mb-2">
-                        <TrendingUp size={14} strokeWidth={2} className="text-blue-200" />
-                        <p
-                          className="text-xs uppercase font-bold tracking-wider text-blue-100"
-                          style={{ fontFamily: '"Archivo", sans-serif' }}
-                        >
-                          ROAS {data.isFreeTrialModel ? "(Front-End)" : ""}
-                        </p>
-                        <InfoTooltip>
-                          {data.isFreeTrialModel
-                            ? "Return on ad spend on first-month cash. With free trials, this only reflects converted members' first-month dues — the trial itself produces $0. Judge long-term performance on CAC and LTV."
-                            : "Return on first-month cash per dollar of ad spend (excludes agency fees). Combines FEO revenue and first-month membership dues."}
-                        </InfoTooltip>
-                      </div>
-                      <p
-                        className="text-3xl md:text-4xl leading-none text-white"
-                        style={{ fontFamily: '"JetBrains Mono", monospace', fontWeight: 600 }}
-                      >
-                        {data.totalAdSpend > 0 ? `${data.ROAS.toFixed(2)}×` : "—"}
-                      </p>
-                      <p
-                        className="text-xs mt-2 text-blue-100"
-                        style={{ fontFamily: '"Archivo", sans-serif' }}
-                      >
-                        Front-end cash ÷ ad spend
-                      </p>
-                    </div>
-
-                    {/* MEMBER CAC */}
-                    <div className="relative bg-blue-700 rounded-lg p-5 text-white">
-                      <div className="flex items-center gap-1.5 mb-2">
-                        <Target size={14} strokeWidth={2} className="text-blue-200" />
-                        <p
-                          className="text-xs uppercase font-bold tracking-wider text-blue-100"
-                          style={{ fontFamily: '"Archivo", sans-serif' }}
-                        >
-                          Member CAC
-                        </p>
-                        <InfoTooltip>
-                          Total marketing cost (ad spend + agency fees) divided by actual converted members. This is what it truly costs to win one paying member. For FEO models, this is higher than cost per signup because not every signup converts.
-                        </InfoTooltip>
-                      </div>
-                      <p
-                        className="text-3xl md:text-4xl leading-none text-white"
-                        style={{ fontFamily: '"JetBrains Mono", monospace', fontWeight: 600 }}
-                      >
-                        {data.memberCAC > 0
-                          ? `$${data.memberCAC.toLocaleString("en-US", { maximumFractionDigits: 0 })}`
-                          : "—"}
-                      </p>
-                      <p
-                        className="text-xs mt-2 text-blue-100"
-                        style={{ fontFamily: '"Archivo", sans-serif' }}
-                      >
-                        Total cost ÷ memberships
-                      </p>
-                    </div>
-
-                    {/* MEMBER LTV */}
-                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-5">
-                      <div className="flex items-center gap-1.5 mb-2">
-                        <Users size={14} strokeWidth={2} className="text-stone-500" />
-                        <p
-                          className="text-xs uppercase font-bold tracking-wider text-stone-500"
-                          style={{ fontFamily: '"Archivo", sans-serif' }}
-                        >
-                          Member LTV
-                        </p>
-                        <InfoTooltip>
-                          Total revenue an average member generates before cancelling. Calculated as monthly ticket divided by monthly churn.
-                        </InfoTooltip>
-                      </div>
-                      <p
-                        className="text-3xl md:text-4xl leading-none"
-                        style={{ fontFamily: '"JetBrains Mono", monospace', fontWeight: 600, color: "#0c1a3d" }}
-                      >
-                        {data.ltvPerMember > 0
-                          ? `$${data.ltvPerMember.toLocaleString("en-US", { maximumFractionDigits: 0 })}`
-                          : "—"}
-                      </p>
-                      <p
-                        className="text-xs mt-2 text-stone-500"
-                        style={{ fontFamily: '"Archivo", sans-serif' }}
-                      >
-                        Ticket ÷ churn
-                      </p>
-                    </div>
-
-                    {/* CAC-TO-LTV */}
-                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-5">
-                      <div className="flex items-center gap-1.5 mb-2">
-                        <ShieldAlert size={14} strokeWidth={2} className="text-stone-500" />
-                        <p
-                          className="text-xs uppercase font-bold tracking-wider text-stone-500"
-                          style={{ fontFamily: '"Archivo", sans-serif' }}
-                        >
-                          CAC-to-LTV
-                        </p>
-                        <InfoTooltip>
-                          What percentage of a member's lifetime value you spend to acquire them. Under 20% is excellent. Over 100% means each member costs more than they'll ever pay you.
-                        </InfoTooltip>
-                      </div>
-                      <p
-                        className="text-3xl md:text-4xl leading-none"
-                        style={{
-                          fontFamily: '"JetBrains Mono", monospace',
-                          fontWeight: 600,
-                          color: data.cacToLtv === 0 ? "#0c1a3d" : data.cacToLtv > 100 ? "#9f1239" : data.cacToLtv > 50 ? "#b45309" : "#065f46",
-                        }}
-                      >
-                        {data.cacToLtv > 0 ? `${data.cacToLtv.toFixed(1)}%` : "—"}
-                      </p>
-                      <p
-                        className="text-xs mt-2 text-stone-500"
-                        style={{ fontFamily: '"Archivo", sans-serif' }}
-                      >
-                        Member CAC as % of LTV
-                      </p>
-                    </div>
-                  </div>
-                </SectionCard>
-
-                {/* EFFICIENCY METRICS */}
-                <SectionCard
-                  title="Efficiency Metrics"
-                  description="Time-to-recovery, break-even thresholds, and total spend. The payback period is the cash-flow risk indicator — over 6 months gets dangerous, especially with high churn."
-                >
-                  <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
-                    {[
-                      {
-                        label: "Member Payback",
-                        value: data.paybackMonths > 0 ? `${data.paybackMonths.toFixed(1)} mo` : "—",
-                        icon: Clock,
-                        tip: "How many months of ticket revenue it takes to fully recover the cost of acquiring a member. Counted from the moment they become a member.",
-                      },
-                      {
-                        label: "Break-even Members",
-                        value: data.breakEvenMembers > 0 ? data.breakEvenMembers.toLocaleString() : "—",
-                        icon: Target,
-                        tip: "Minimum number of new members needed at the current ticket price to fully cover total marketing spend (ads + agency) in first-month revenue.",
-                      },
-                      {
-                        label: "Total Marketing Cost",
-                        value:
-                          data.totalMarketingCost > 0
-                            ? `$${data.totalMarketingCost.toLocaleString("en-US", { maximumFractionDigits: 0 })}`
-                            : "—",
-                        icon: DollarSign,
-                        tip: "Total monthly marketing investment — all ad channels combined plus agency fees.",
-                      },
-                      {
-                        label: "Front-End Cash",
-                        value:
-                          data.frontEndCash > 0
-                            ? `$${data.frontEndCash.toLocaleString("en-US", { maximumFractionDigits: 0 })}`
-                            : "—",
-                        icon: DollarSign,
-                        tip: "First-month revenue generated by new acquisitions — FEO revenue (if paid) plus first-month membership dues. Drives ROAS.",
-                      },
-                      {
-                        label: "Member Lifetime",
-                        value:
-                          data.churnRate > 0 ? `${(1 / (data.churnRate / 100)).toFixed(1)} mo` : "—",
-                        icon: Users,
-                        tip: "Average months a member stays before cancelling. Calculated as 1 ÷ monthly churn rate.",
-                      },
-                    ].map((m) => (
-                      <div
-                        key={m.label}
-                        className="border border-slate-200 rounded-lg p-4 bg-white"
-                      >
-                        <div className="flex items-center gap-1.5 mb-1.5">
-                          <m.icon size={12} strokeWidth={2} className="text-stone-500" />
-                          <p
-                            className="text-xs uppercase font-semibold tracking-wider text-stone-600"
-                            style={{ fontFamily: '"Archivo", sans-serif' }}
-                          >
-                            {m.label}
-                          </p>
-                          <InfoTooltip>{m.tip}</InfoTooltip>
-                        </div>
-                        <p
-                          className="text-2xl"
-                          style={{
-                            fontFamily: '"JetBrains Mono", monospace',
-                            fontWeight: 600,
-                            color: "#0c1a3d",
-                          }}
-                        >
-                          {m.value}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                </SectionCard>
-
-                {/* AD SPEND MIX */}
-                {data.totalAdSpend > 0 && (
-                  <SectionCard
-                    title="Ad Spend Mix"
-                    description="Channel allocation. Heavy reliance on one platform is concentration risk — diversify when CPL volatility hits."
-                  >
-                    <div className="space-y-4">
-                      {[
-                        { label: "Meta", pct: data.metaPct, color: "bg-blue-700" },
-                        { label: "Google", pct: data.googlePct, color: "bg-emerald-600" },
-                        { label: "Organic", pct: data.organicPct, color: "bg-amber-500" },
-                      ].map(({ label, pct, color }) => (
-                        <div key={label}>
-                          <div className="flex justify-between items-baseline mb-1.5">
-                            <span
-                              className="text-sm font-semibold"
-                              style={{
-                                fontFamily: '"Archivo", sans-serif',
-                                color: "#0c1a3d",
-                              }}
-                            >
-                              {label}
-                            </span>
-                            <span
-                              className="text-sm"
-                              style={{
-                                fontFamily: '"JetBrains Mono", monospace',
-                                color: "#0c1a3d",
-                              }}
-                            >
-                              {pct.toFixed(1)}%
-                            </span>
-                          </div>
-                          <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
-                            <div
-                              className={`h-full ${color} transition-all duration-500`}
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                    {data.agencyOfSpend > 0 && (
-                      <p
-                        className="text-xs text-stone-500 mt-4 pt-4 border-t border-slate-200"
-                        style={{ fontFamily: '"Archivo", sans-serif' }}
-                      >
-                        Agency fees = {data.agencyOfSpend.toFixed(1)}% of ad spend
-                      </p>
-                    )}
-                  </SectionCard>
-                )}
-
-                {/* MARKETING HEALTH SCORE */}
-                {data.totalAdSpend > 0 && data.healthScore >= 0 && (data.memberCAC > 0 || data.ROAS > 0) && (
-                  <SectionCard
-                    title="Marketing Health Score"
-                    description={
-                      data.isFreeTrialModel
-                        ? "For free-trial models, ROAS is meaningless. Score is driven entirely by CAC-to-LTV: how cheaply you acquire members vs. their lifetime value."
-                        : "CAC-to-LTV is the dominant signal (base = 100 − CAC-to-LTV%). ROAS adds or subtracts a small modifier (±20 max), with 2× being neutral."
-                    }
-                  >
-                    {(() => {
-                      const score = data.healthScore;
-                      const sev = score >= 80 ? "green" : score >= 50 ? "yellow" : "red";
-                      const sevStyles = {
-                        green: { bg: "bg-emerald-50", border: "border-emerald-300", text: "text-emerald-900", label: "text-emerald-700", bar: "bg-emerald-600" },
-                        yellow: { bg: "bg-amber-50", border: "border-amber-300", text: "text-amber-900", label: "text-amber-700", bar: "bg-amber-500" },
-                        red: { bg: "bg-rose-50", border: "border-rose-300", text: "text-rose-900", label: "text-rose-700", bar: "bg-rose-600" },
-                      }[sev];
-                      const sevLabel = score >= 80 ? "Green — Healthy" : score >= 50 ? "Yellow — Monitor" : "Red — At Risk";
-                      return (
-                        <div className={`border rounded-lg p-5 ${sevStyles.bg} ${sevStyles.border}`}>
-                          <div className="flex justify-between items-baseline mb-3 flex-wrap gap-2">
-                            <span
-                              className={`text-xs uppercase tracking-wider font-bold ${sevStyles.label}`}
-                              style={{ fontFamily: '"Archivo", sans-serif' }}
-                            >
-                              {sevLabel}
-                            </span>
-                            <span
-                              className={`text-2xl ${sevStyles.text}`}
-                              style={{ fontFamily: '"JetBrains Mono", monospace', fontWeight: 600 }}
-                            >
-                              {Math.round(score)} / 100
-                            </span>
-                          </div>
-                          <div className="h-3 bg-white rounded-full overflow-hidden border border-slate-200">
-                            <div
-                              className={`h-full ${sevStyles.bar} transition-all duration-500`}
-                              style={{ width: `${score}%` }}
-                            />
-                          </div>
-                          <div
-                            className="flex justify-between mt-1.5 text-[10px] text-stone-500"
-                            style={{ fontFamily: '"JetBrains Mono", monospace' }}
-                          >
-                            <span>0</span>
-                            <span className="text-rose-600">50</span>
-                            <span className="text-emerald-600">80</span>
-                            <span>100</span>
-                          </div>
-                        </div>
-                      );
-                    })()}
-                  </SectionCard>
-                )}
-
-                {/* CHURN IMPROVEMENT SIMULATOR — marketing-aware before/after */}
-                {data.churnRate > 0 && data.membershipPrice > 0 && data.memberCAC > 0 && (
-                  <SectionCard
-                    title="Churn Improvement Simulator"
-                    description="Drag the slider to model a new churn rate. Watch how LTV, CAC-to-LTV, and payback shift. Even a 1% reduction in churn compounds into massive LTV gains."
-                  >
-                    {(() => {
-                      const currentChurn = data.churnRate;
-                      const defaultSim = Math.max(0, currentChurn - 1);
-                      const improvedChurn =
-                        simChurnRaw === null
-                          ? defaultSim
-                          : Math.min(Math.max(simChurnRaw, 0), currentChurn);
-                      const improvement = Math.max(0, currentChurn - improvedChurn);
-                      const improvedLTV =
-                        improvedChurn > 0
-                          ? data.membershipPrice / (improvedChurn / 100)
-                          : Infinity;
-                      const improvedCacToLtv =
-                        improvedLTV > 0 && data.memberCAC > 0
-                          ? (data.memberCAC / improvedLTV) * 100
-                          : 0;
-                      const improvedLifetime =
-                        improvedChurn > 0 ? 1 / (improvedChurn / 100) : Infinity;
-                      const ltvGain = isFinite(improvedLTV)
-                        ? improvedLTV - data.ltvPerMember
-                        : 0;
-                      const currentLifetime = currentChurn > 0 ? 1 / (currentChurn / 100) : 0;
-
-                      return (
-                        <>
-                          <div className="border border-slate-200 rounded-lg p-5 bg-slate-50 mb-5">
-                            <div className="flex justify-between items-start mb-3 flex-wrap gap-2">
-                              <div>
-                                <span
-                                  className="font-semibold text-sm flex items-center gap-1"
-                                  style={{
-                                    fontFamily: '"Archivo", sans-serif',
-                                    color: "#0c1a3d",
-                                  }}
-                                >
-                                  Simulated Monthly Churn
-                                  <InfoTooltip>
-                                    Drag to model a new churn rate. The simulator caps at your current churn — you can model improvements, not regressions. Independent of the funnel simulator above.
-                                  </InfoTooltip>
-                                </span>
-                                <p
-                                  className="text-xs text-stone-500 mt-1"
-                                  style={{ fontFamily: '"Archivo", sans-serif' }}
-                                >
-                                  Current: {currentChurn.toFixed(1)}%
-                                  {improvement > 0 && (
-                                    <span className="text-emerald-700 font-semibold">
-                                      {" · −"}
-                                      {improvement.toFixed(1)}% improvement
-                                    </span>
-                                  )}
-                                </p>
-                              </div>
-                              <span
-                                className="text-3xl"
-                                style={{
-                                  fontFamily: '"JetBrains Mono", monospace',
-                                  fontWeight: 600,
-                                  color: "#0c1a3d",
-                                }}
-                              >
-                                {improvedChurn.toFixed(1)}%
-                              </span>
-                            </div>
-                            <input
-                              type="range"
-                              min="0"
-                              max={currentChurn || 1}
-                              step="0.1"
-                              value={improvedChurn}
-                              onChange={(e) =>
-                                setSimChurnRaw(parseFloat(e.target.value))
-                              }
-                              className="w-full accent-blue-700"
-                              aria-label="Simulated monthly churn rate"
-                            />
-                            <div
-                              className="flex justify-between mt-1 text-xs text-stone-500"
-                              style={{ fontFamily: '"JetBrains Mono", monospace' }}
-                            >
-                              <span>0% (zero churn)</span>
-                              <span>{(currentChurn / 2).toFixed(1)}%</span>
-                              <span>{currentChurn.toFixed(1)}% (current)</span>
-                            </div>
-                          </div>
-
-                          {/* Before/After result panel */}
-                          <div className="bg-emerald-50 border border-emerald-300 rounded-lg p-5">
-                            <p
-                              className="text-xs uppercase tracking-wider text-emerald-700 font-bold mb-4"
-                              style={{ fontFamily: '"Archivo", sans-serif' }}
-                            >
-                              Before → After
-                            </p>
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                              {[
-                                {
-                                  label: "Member Lifetime",
-                                  before: currentLifetime > 0 ? `${currentLifetime.toFixed(1)}mo` : "—",
-                                  after: isFinite(improvedLifetime) ? `${improvedLifetime.toFixed(1)}mo` : "∞",
-                                },
-                                {
-                                  label: "Member LTV",
-                                  before:
-                                    data.ltvPerMember > 0
-                                      ? `$${data.ltvPerMember.toLocaleString("en-US", { maximumFractionDigits: 0 })}`
-                                      : "—",
-                                  after: isFinite(improvedLTV)
-                                    ? `$${improvedLTV.toLocaleString("en-US", { maximumFractionDigits: 0 })}`
-                                    : "∞",
-                                  sub:
-                                    isFinite(ltvGain) && ltvGain > 0
-                                      ? `+$${ltvGain.toLocaleString("en-US", { maximumFractionDigits: 0 })}/member`
-                                      : null,
-                                },
-                                {
-                                  label: "CAC-to-LTV",
-                                  before:
-                                    data.cacToLtv > 0 ? `${data.cacToLtv.toFixed(1)}%` : "—",
-                                  after:
-                                    improvedCacToLtv > 0
-                                      ? `${improvedCacToLtv.toFixed(1)}%`
-                                      : "—",
-                                },
-                              ].map((row) => (
-                                <div key={row.label}>
-                                  <p
-                                    className="text-xs text-stone-600 mb-1"
-                                    style={{ fontFamily: '"Archivo", sans-serif' }}
-                                  >
-                                    {row.label}
-                                  </p>
-                                  <div className="flex items-baseline gap-1.5 flex-wrap">
-                                    <span
-                                      className="text-base text-stone-400 line-through"
-                                      style={{
-                                        fontFamily: '"JetBrains Mono", monospace',
-                                      }}
-                                    >
-                                      {row.before}
-                                    </span>
-                                    <ArrowDown
-                                      size={12}
-                                      className="text-emerald-700 rotate-[-90deg]"
-                                    />
-                                    <span
-                                      className="text-2xl text-emerald-800"
-                                      style={{
-                                        fontFamily: '"JetBrains Mono", monospace',
-                                        fontWeight: 600,
-                                      }}
-                                    >
-                                      {row.after}
-                                    </span>
-                                  </div>
-                                  {row.sub && (
-                                    <p
-                                      className="text-xs text-emerald-700 font-semibold mt-1"
-                                      style={{ fontFamily: '"Archivo", sans-serif' }}
-                                    >
-                                      {row.sub}
-                                    </p>
-                                  )}
-                                  {row.note && (
-                                    <p
-                                      className="text-xs text-stone-500 mt-1 italic"
-                                      style={{ fontFamily: '"Archivo", sans-serif' }}
-                                    >
-                                      {row.note}
-                                    </p>
-                                  )}
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        </>
-                      );
-                    })()}
-                  </SectionCard>
-                )}
-
-                {/* MARKETING INSIGHTS — offer-aware, focused on spend economics */}
-                {(() => {
-                  const msgs = [];
-                  // Universal
-                  if (data.totalAdSpend > 0 && data.metaPct > 80)
-                    msgs.push({
-                      sev: "blue",
-                      icon: Info,
-                      text: "Heavy reliance on Meta. Diversifying spend into Google can reduce CPL volatility when Meta auctions get expensive — and gives you a second channel to learn from.",
-                    });
-                  if (data.memberCAC > 0 && data.ltvPerMember > 0) {
-                    if (data.cacToLtv > 100)
-                      msgs.push({
-                        sev: "red",
-                        icon: AlertTriangle,
-                        text: "Member CAC exceeds LTV — every member is acquired at a loss at current churn and ticket. Reduce churn, raise ticket, improve conversion, or cut spend.",
-                      });
-                    else if (data.cacToLtv < 20)
-                      msgs.push({
-                        sev: "green",
-                        icon: CheckCircle2,
-                        text: "Strong CAC-to-LTV ratio — under 20% is excellent. Member economics support scaling spend.",
-                      });
-                    if (data.paybackMonths > 6)
-                      msgs.push({
-                        sev: "red",
-                        icon: AlertTriangle,
-                        text: `Member payback period of ${data.paybackMonths.toFixed(1)} months is high — cash flow risk, especially at current churn. Focus on raising ticket or reducing churn.`,
-                      });
-                  }
-                  // Offer-type aware
-                  if (data.feoOn) {
-                    if (data.isFreeTrialModel) {
-                      msgs.push({
-                        sev: "blue",
-                        icon: Info,
-                        text: "Free trial model — front-end ROAS will always look low or zero. Judge performance on Member CAC, LTV, and CAC-to-LTV instead.",
-                      });
-                      if (data.feoCloseRate > 0 && data.feoCloseRate < 30)
-                        msgs.push({
-                          sev: "yellow",
-                          icon: AlertTriangle,
-                          text: `Trial-to-membership conversion at ${data.feoCloseRate.toFixed(0)}% is below the 30% floor. The trial experience and onboarding sales process are the bottleneck — not the marketing.`,
-                        });
-                    } else if (feoType === "low_barrier" && data.totalAdSpend > 0) {
-                      if (data.feoRevenue < data.totalAdSpend)
-                        msgs.push({
-                          sev: "yellow",
-                          icon: AlertTriangle,
-                          text: "Low-barrier offer revenue isn't covering ad spend in month one. Reconsider offer pricing, or accept the upfront loss as paid back by long-term LTV.",
-                        });
-                    } else if (feoType === "challenge") {
-                      if (data.feoCloseRate > 0 && data.feoCloseRate < 20)
-                        msgs.push({
-                          sev: "yellow",
-                          icon: AlertTriangle,
-                          text: `Challenge-to-membership conversion at ${data.feoCloseRate.toFixed(0)}% is below the 20% floor. Reinforce the membership pitch in the final challenge weeks.`,
-                        });
-                    }
-                  } else if (data.ROAS > 0) {
-                    if (data.ROAS < 0.75)
-                      msgs.push({
-                        sev: "red",
-                        icon: AlertTriangle,
-                        text: "Direct-to-membership ROAS under 0.75× — first-month revenue isn't covering ad spend. Consider testing a low-barrier offer or challenge to widen the top of the funnel.",
-                      });
-                    else if (data.ROAS < 1.5)
-                      msgs.push({
-                        sev: "yellow",
-                        icon: AlertTriangle,
-                        text: "Direct-to-membership ROAS in the 0.75–1.5× range. Working, but room to push — long-term LTV is doing the heavy lifting here.",
-                      });
-                    else
-                      msgs.push({
-                        sev: "green",
-                        icon: CheckCircle2,
-                        text: "Direct membership ROAS above 1.5× is strong. You're acquiring efficiently without needing an FEO.",
-                      });
-                  }
-                  if (msgs.length === 0) return null;
-                  const sevStyles = {
-                    red: { bg: "bg-rose-50", border: "border-rose-300", text: "text-rose-900", icon: "text-rose-700" },
-                    yellow: { bg: "bg-amber-50", border: "border-amber-300", text: "text-amber-900", icon: "text-amber-700" },
-                    green: { bg: "bg-emerald-50", border: "border-emerald-300", text: "text-emerald-900", icon: "text-emerald-700" },
-                    blue: { bg: "bg-blue-50", border: "border-blue-300", text: "text-blue-900", icon: "text-blue-700" },
-                  };
-                  return (
-                    <SectionCard
-                      title="Marketing Insights"
-                      description="What the spend-side data is telling us. Coach execution first, ad levers second — these recommendations assume the funnel-side fixes are already in motion."
-                    >
-                      <div className="space-y-3">
-                        {msgs.map((m, i) => {
-                          const s = sevStyles[m.sev];
-                          return (
-                            <div
-                              key={i}
-                              className={`border ${s.border} ${s.bg} rounded-lg p-4`}
-                            >
-                              <div className="flex gap-3 items-start">
-                                <m.icon
-                                  size={18}
-                                  strokeWidth={2.5}
-                                  className={`${s.icon} shrink-0 mt-0.5`}
-                                />
-                                <p
-                                  className={`text-sm leading-relaxed ${s.text}`}
-                                  style={{ fontFamily: '"Archivo", sans-serif' }}
-                                >
-                                  {m.text}
-                                </p>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </SectionCard>
-                  );
-                })()}
-
-                {/* MARKETING BENCHMARKS */}
-                <SectionCard
-                  title="Marketing Benchmarks"
-                  description={
-                    data.feoOn
-                      ? data.isFreeTrialModel
-                        ? "Free-trial benchmarks — front-end ROAS not applicable"
-                        : feoType === "challenge"
-                        ? "Challenge benchmarks"
-                        : "Low-barrier / paid FEO benchmarks"
-                      : "Direct-to-membership benchmarks"
-                  }
-                >
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {[
-                      { metric: "Monthly Churn", good: "≤ 5%", ok: "5–7%", bad: "> 7%" },
-                      { metric: "Member CAC", good: "< 1 mo ticket", ok: "1–3 mo", bad: "> 3 mo" },
-                      { metric: "CAC-to-LTV", good: "< 20%", ok: "20–50%", bad: "> 50%" },
-                      { metric: "Member Payback", good: "< 3 mo", ok: "3–6 mo", bad: "> 6 mo" },
-                      data.isFreeTrialModel
-                        ? { metric: "Trial → Member", good: "> 50%", ok: "30–50%", bad: "< 30%" }
-                        : feoType === "low_barrier"
-                        ? { metric: "Offer → Member", good: "> 50%", ok: "25–50%", bad: "< 25%" }
-                        : feoType === "challenge"
-                        ? { metric: "Challenge → Member", good: "> 35%", ok: "20–35%", bad: "< 20%" }
-                        : { metric: "Direct ROAS", good: "> 1.5×", ok: "0.75–1.5×", bad: "< 0.75×" },
-                    ].map(({ metric, good, ok, bad }) => (
-                      <div
-                        key={metric}
-                        className="border border-slate-200 rounded-lg p-4 bg-white"
-                      >
-                        <p
-                          className="text-xs uppercase font-bold tracking-wider text-stone-500 mb-3"
-                          style={{ fontFamily: '"Archivo", sans-serif' }}
-                        >
-                          {metric}
-                        </p>
-                        <div className="space-y-1.5">
-                          {[
-                            { label: "Good", val: good, color: "text-emerald-700" },
-                            { label: "Watch", val: ok, color: "text-amber-700" },
-                            { label: "Risk", val: bad, color: "text-rose-700" },
-                          ].map(({ label, val, color }) => (
-                            <div
-                              key={label}
-                              className="flex justify-between items-baseline text-xs"
-                            >
-                              <span className={`${color} font-semibold`}>● {label}</span>
-                              <span
-                                className={color}
-                                style={{ fontFamily: '"JetBrains Mono", monospace' }}
-                              >
-                                {val}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </SectionCard>
-              </>
-            )}
-
             <div className="text-center pt-6 pb-4">
               <Sparkles
                 size={16}
@@ -5431,7 +4615,7 @@ export default function CSFunnelCoach() {
                 className="text-xs text-stone-400"
                 style={{ fontFamily: '"JetBrains Mono", monospace' }}
               >
-                Internal CS Coaching Tool · build v2.0 · funnel + marketing
+                Internal CS Coaching Tool · build v1.0
               </span>
             </div>
           </div>
